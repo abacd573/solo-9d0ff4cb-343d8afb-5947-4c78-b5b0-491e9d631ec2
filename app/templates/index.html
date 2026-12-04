@@ -28,6 +28,99 @@
 <main>
 <section class="card">
   <div class="card-head">
+    <h2>受限词表预测 <span class="pill">每会话缓存上限 {{ cache_limit }} 条 · 当前 {{ cache_size }} 条</span></h2>
+  </div>
+  <p class="hint">选择一个输入词和一组允许输出的候选词：原始分数 <code>logit = (embed[输入] + bias[输入]) · embed[候选]</code>，
+    概率的 softmax <strong>只在所选候选词内归一化</strong>。同一输入换一组候选词时，仍有效的原始分数直接从缓存复用；
+    每个分数标注「复用」或「重算」。缓存按 LRU 淘汰，每会话最多 {{ cache_limit }} 条。</p>
+  <form method="post" action="{{ url_for('predict') }}" class="predict-form">
+    <div class="form-block">
+      <h3>输入词（单选）</h3>
+      <div class="chip-row">
+        {% for w in vocab %}
+        <label class="chip">
+          <input type="radio" name="input_word" value="{{ w }}"
+            {{ 'checked' if (last_predict and last_predict.input_word == w) or (not last_predict and loop.first) }}>
+          <span>{{ w }}</span>
+        </label>
+        {% endfor %}
+      </div>
+    </div>
+    <div class="form-block">
+      <h3>允许输出的候选词（可多选，至少一个）</h3>
+      <div class="chip-row">
+        {% for w in vocab %}
+        <label class="chip">
+          <input type="checkbox" name="candidates" value="{{ w }}"
+            {{ 'checked' if (last_predict and w in last_predict.candidates | map(attribute='word')) or (not last_predict and loop.index <= 2) }}>
+          <span>{{ w }}</span>
+        </label>
+        {% endfor %}
+      </div>
+    </div>
+    <button type="submit">在候选词内试算预测</button>
+  </form>
+
+  {% if last_predict %}
+  {% set pr = last_predict %}
+  <div class="result ok">
+    <h3>最近一次预测 <span class="pill">输入词 {{ pr.input_word }}</span>
+      <span class="pill">模型第 {{ pr.step }} 步快照</span></h3>
+    <p class="hint">本次复用 {{ pr.reused }} 条、重算 {{ pr.recomputed }} 条{% if pr.evicted %}、LRU 淘汰 {{ pr.evicted }} 条{% endif %}；
+      下列概率仅在这 {{ pr.candidates | length }} 个候选词之间归一化，合计为 1。</p>
+    <table class="diff-table predict-table">
+      <thead><tr><th>候选词</th><th>原始分数 logit</th><th>受限概率</th><th>分数来源</th></tr></thead>
+      <tbody>
+      {% for e in pr.candidates %}
+        <tr>
+          <td><code>{{ e.word }}</code></td>
+          <td>{{ '%.6g'|format(e.score) }}</td>
+          <td>{{ '%.6g'|format(e.prob) }}</td>
+          <td>
+            {% if e.source == 'reused' %}
+              <span class="tag reused">复用缓存</span>
+            {% else %}
+              <span class="tag recomputed">当场重算</span>
+            {% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <p class="hint small">缓存条目数：{{ pr.cache_size }} / {{ pr.cache_limit }}。换一组候选词再提交，可观察重叠候选显示「复用缓存」、新候选显示「当场重算」。</p>
+  </div>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>嵌入向量修正</h2>
+  <p class="hint">填写一个词的新嵌入向量（{{ model_d }} 个数字，空格或逗号分隔）。共享权重下输出层 <code>head = embed.T</code>，
+    所以该词在输出层的权重随同一行一并更新，独立权重 <code>bias</code> 不变。长度不符或含 NaN/Inf 等非有限值时拒绝写入，
+    原权重与缓存完整保留。写入后会当场清理所有依赖该行的缓存分数并报告条数。</p>
+  <form method="post" action="{{ url_for('correct') }}" class="row correct-form">
+    <select name="word" aria-label="选择词">
+      {% for w in vocab %}<option value="{{ w }}">{{ w }}</option>{% endfor %}
+    </select>
+    <input type="text" name="vector" placeholder="例如：1.5, -2, 0, 3.25（恰好 4 个有限数）" size="42" required>
+    <button type="submit">更新该词嵌入</button>
+  </form>
+  {% if last_correct %}
+  {% set cr = last_correct %}
+  <div class="result {{ 'ok' if cr.applied else 'bad' }}">
+    <h3>{{ '修正已应用' if cr.applied else '修正被拒绝 · 原权重与缓存保留' }}
+      <span class="pill">词 {{ cr.word }}</span></h3>
+    {% if cr.applied %}
+      <p class="hint">当场清理失效缓存 <strong>{{ cr.purged }}</strong> 条；受影响的是输入词或候选词等于 <code>{{ cr.word }}</code> 的分数，其余缓存继续复用。</p>
+      <p class="hint small">旧向量：[{{ cr.old_row | map('string') | join(', ') }}] → 新向量：[{{ cr.new_row | map('string') | join(', ') }}]</p>
+    {% else %}
+      <p class="reason">{{ cr.reason }}</p>
+    {% endif %}
+  </div>
+  {% endif %}
+</section>
+
+<section class="card">
+  <div class="card-head">
     <h2>当前模型 <span class="pill">第 {{ state.step }} 步</span></h2>
     <form method="post" action="{{ url_for('train') }}" class="inline">
       <button type="submit">训练 1 步（SGD）</button>
@@ -50,6 +143,14 @@
         {% endfor %}
       </table>
       <p class="hint small">每行为一个 token 的向量（embed 行对应词表项，head 行为维度）。</p>
+      {% if name in ('embed', 'bias') %}
+      <p class="hint small">逐行版本号（任一相关行版本变化，对应缓存分数即失效重算）：</p>
+      <div class="ver-row">
+        {% for w in vocab %}
+        <span class="ver-chip"><code>{{ w }}</code> v{{ row_versions[name][loop.index0] }}</span>
+        {% endfor %}
+      </div>
+      {% endif %}
     </div>
     {% endfor %}
   </div>

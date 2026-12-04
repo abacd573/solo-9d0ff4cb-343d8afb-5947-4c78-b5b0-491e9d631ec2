@@ -359,3 +359,35 @@ def max_abs_diff(a: Params, b: Params) -> dict[str, float]:
 
 def max_diff_value(diff: dict[str, float]) -> float:
     return max(diff.values()) if diff else 0.0
+
+
+# ---------------------------------------------------------------------------
+# Restricted-vocabulary prediction
+# ---------------------------------------------------------------------------
+
+
+def score_pair(params: Params, input_id: int, cand_id: int) -> float:
+    """Raw (unnormalised) logit of ``cand_id`` given the single input token.
+
+    With the one-hot input for token ``i`` the bag-of-words forward pass
+    collapses to::
+
+        hidden_i = embed[i] + bias[i]
+        logit_j  = hidden_i @ head[:, j]
+                 = hidden_i @ embed[j]          # head == embed.T
+
+    so a single cached score depends on exactly three parameter rows:
+    ``embed[input_id]``, ``bias[input_id]`` and ``embed[cand_id]``.  The row
+    versions kept beside the model state therefore fully determine whether a
+    cached score is still valid.
+    """
+    hidden = params.embed[input_id] + params.bias[input_id]
+    return float(hidden @ params.embed[cand_id])
+
+
+def restricted_softmax(scores: list[float]) -> list[float]:
+    """Softmax normalised only over the selected candidate scores."""
+    z = np.asarray(scores, dtype=np.float64)
+    z = z - z.max()
+    e = np.exp(z)
+    return (e / e.sum()).tolist()

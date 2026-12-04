@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -23,10 +25,12 @@ from flask import (
     has_request_context,
 )
 
+from .cache import SCORE_CACHE_LIMIT, ScoreCache, fresh_versions
 from .model import (
     STEPS,
     V,
     D,
+    VOCAB,
     FORMAT_FULL,
     FORMAT_TIED,
     Params,
@@ -38,6 +42,8 @@ from .model import (
     max_abs_diff,
     max_diff_value,
     npz_sizes,
+    restricted_softmax,
+    score_pair,
     train_steps,
     train_step,
     merged_embed_gradient,
@@ -61,6 +67,18 @@ class StateStore:
         self.exports.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
 
+    @contextmanager
+    def locked(self) -> Any:
+        """Hold the process-wide store lock for a whole request transaction.
+
+        Predictions read the parameter snapshot, the row versions and the
+        cache in one critical section, so interleaved corrections, training
+        steps or loads cannot make a single response mix scores from two
+        different parameter sets.
+        """
+        with self._lock:
+            yield
+
     def _path(self, sid: str) -> Path:
         return self.root / f"{sid}.json"
 
@@ -72,7 +90,13 @@ class StateStore:
                 self.write(sid, state)
                 return state
             with path.open("r", encoding="utf-8") as fh:
-                return json.load(fh)
+                state = json.load(fh)
+            # Backfill fields introduced after a state file was first written.
+            state.setdefault("row_versions", fresh_versions())
+            state.setdefault("score_cache", [])
+            state.setdefault("last_predict", None)
+            state.setdefault("last_correct", None)
+            return state
 
     def write(self, sid: str, state: dict[str, Any]) -> None:
         with self._lock:
@@ -88,6 +112,12 @@ class StateStore:
             "step": 0,
             "embed": p.embed.tolist(),
             "bias": p.bias.tolist(),
+            # Per-row monotone versions backing score-cache validity.
+            "row_versions": fresh_versions(),
+            # LRU list of cached raw scores (oldest entry first); cap 64.
+            "score_cache": [],
+            "last_predict": None,
+            "last_correct": None,
             "exported": {},
             "last_verify": None,
             "last_load": None,
@@ -121,6 +151,46 @@ def state_from_params(state: dict[str, Any], params: Params) -> dict[str, Any]:
     state["embed"] = params.embed.tolist()
     state["bias"] = params.bias.tolist()
     return state
+
+
+def get_cache(state: dict[str, Any]) -> ScoreCache:
+    return ScoreCache.from_state(state.get("score_cache", []))
+
+
+def save_cache(state: dict[str, Any], cache: ScoreCache) -> None:
+    state["score_cache"] = cache.to_state()
+
+
+def apply_mutation(
+    state: dict[str, Any],
+    new_embed: np.ndarray,
+    new_bias: np.ndarray,
+) -> tuple[int, int]:
+    """Apply new parameter arrays with minimal row-version bumps.
+
+    Only rows whose values actually changed get their version bumped, so
+    cached scores on untouched rows stay reusable.  Afterwards every cache
+    entry whose captured versions are now outdated is purged eagerly.
+
+    Returns ``(changed_embed_rows, purged_entries)``.
+    """
+    old_embed = np.asarray(state["embed"], dtype=np.float64)
+    old_bias = np.asarray(state["bias"], dtype=np.float64)
+    versions = state["row_versions"]
+    changed_embed_rows: list[int] = []
+    for row in range(V):
+        if not np.array_equal(old_embed[row], new_embed[row]):
+            versions["embed"][row] += 1
+            changed_embed_rows.append(row)
+        if not np.array_equal(old_bias[row], new_bias[row]):
+            versions["bias"][row] += 1
+
+    state["embed"] = new_embed.tolist()
+    state["bias"] = new_bias.tolist()
+    cache = get_cache(state)
+    purged = cache.purge_invalid(versions)
+    save_cache(state, cache)
+    return len(changed_embed_rows), purged
 
 
 def _fmt_bytes(n: int) -> str:
@@ -173,6 +243,7 @@ def create_app(data_dir: str | None = None, secret_key: str | None = None) -> Fl
     def index() -> str:
         state = get_state()
         p = params_from_state(state)
+        cache = get_cache(state)
         return render_template(
             "index.html",
             params=p,
@@ -182,6 +253,13 @@ def create_app(data_dir: str | None = None, secret_key: str | None = None) -> Fl
             last_verify=state.get("last_verify"),
             last_load=state.get("last_load"),
             exported=state.get("exported", {}),
+            vocab=VOCAB,
+            model_d=D,
+            cache_size=len(cache),
+            cache_limit=SCORE_CACHE_LIMIT,
+            row_versions=state["row_versions"],
+            last_predict=state.get("last_predict"),
+            last_correct=state.get("last_correct"),
         )
 
     @app.get("/healthz")
@@ -191,17 +269,21 @@ def create_app(data_dir: str | None = None, secret_key: str | None = None) -> Fl
     @app.post("/reset")
     def reset() -> Any:
         store.reset(sid())
-        flash("已恢复到初始参数。", "ok")
+        flash("已恢复到初始参数；行版本号归零，分数缓存与历次结果全部清空。", "ok")
         return redirect(url_for("index"))
 
     @app.post("/train")
     def train() -> Any:
-        state, p = current()
-        p = train_step(p)
-        state["step"] = int(state.get("step", 0)) + 1
-        state_from_params(state, p)
-        save_state(state)
-        flash(f"已训练 1 步，当前第 {state['step']} 步。", "ok")
+        with store.locked():
+            state, p = current()
+            p = train_step(p)
+            state["step"] = int(state.get("step", 0)) + 1
+            _, purged = apply_mutation(state, p.embed, p.bias)
+            save_state(state)
+        flash(
+            f"已训练 1 步，当前第 {state['step']} 步；受影响缓存分数已清理 {purged} 条。",
+            "ok",
+        )
         return redirect(url_for("index"))
 
     def _export(fmt: str) -> dict[str, Any]:
@@ -397,17 +479,191 @@ def create_app(data_dir: str | None = None, secret_key: str | None = None) -> Fl
             return redirect(url_for("index"))
 
         changed = max_abs_diff(current_params, loaded)
-        state_from_params(state, loaded)
-        result.update({"loaded": True, "changed": changed})
+        # Compare before overwriting so only truly different rows bump.
+        _, purged = apply_mutation(state, loaded.embed, loaded.bias)
+        result.update({"loaded": True, "changed": changed, "purged": purged})
         state["last_load"] = _jsonable(result)
         save_state(state)
         if report.get("format") == FORMAT_TIED:
             flash(
-                "已加载共享权重检查点：embed 与 head 由同一数组派生的绑定关系恢复。",
+                "已加载共享权重检查点：embed 与 head 由同一数组派生的绑定关系恢复；"
+                f"失效缓存已清理 {purged} 条。",
                 "ok",
             )
         else:
-            flash("已加载全量检查点：embed/head 转置关系已验证一致。", "ok")
+            flash(
+                "已加载全量检查点：embed/head 转置关系已验证一致；"
+                f"失效缓存已清理 {purged} 条。",
+                "ok",
+            )
+        return redirect(url_for("index"))
+
+    # ------------------------------------------------------------------
+    # Restricted-vocabulary prediction with score caching
+    # ------------------------------------------------------------------
+
+    def _parse_word(value: str | None) -> int:
+        if value not in VOCAB:
+            raise ValueError("请从固定词表中选择一个输入词。")
+        return VOCAB.index(value)
+
+    def _parse_candidates(values: list[str]) -> list[int]:
+        ids: list[int] = []
+        for value in values:
+            value = (value or "").strip()
+            if not value:
+                continue
+            if value not in VOCAB:
+                raise ValueError(f"候选词 {value!r} 不在固定词表中。")
+            idx = VOCAB.index(value)
+            if idx not in ids:
+                ids.append(idx)
+        if not ids:
+            raise ValueError("请至少勾选一个候选输出词。")
+        return ids
+
+    @app.post("/predict")
+    def predict() -> Any:
+        with store.locked():
+            # One snapshot for the whole response: params, row versions and
+            # cache are read together and nothing else can mutate them until
+            # the response is persisted, so every reported score comes from
+            # this same parameter set even when corrections/training/loads
+            # are interleaved between requests.
+            state = get_state()
+            params = params_from_state(state)
+            versions = state["row_versions"]
+            cache = get_cache(state)
+
+            try:
+                input_id = _parse_word(request.form.get("input_word"))
+                cand_ids = _parse_candidates(request.form.getlist("candidates"))
+            except ValueError as exc:
+                flash(str(exc), "err")
+                return redirect(url_for("index"))
+
+            entries: list[dict[str, Any]] = []
+            reused = recomputed = evicted = 0
+            for cand_id in cand_ids:
+                cached = cache.get(input_id, cand_id, versions)
+                if cached is not None:
+                    score = cached
+                    source = "reused"
+                    reused += 1
+                else:
+                    score = score_pair(params, input_id, cand_id)
+                    before = len(cache)
+                    cache.put(input_id, cand_id, score, versions)
+                    source = "recomputed"
+                    recomputed += 1
+                    # A new entry that did not grow the cache displaced an
+                    # older one (LRU eviction at the 64-entry cap).
+                    if len(cache) == before:
+                        evicted += 1
+                entries.append(
+                    {
+                        "word": VOCAB[cand_id],
+                        "score": float(score),
+                        "source": source,
+                    }
+                )
+
+            probs = restricted_softmax([e["score"] for e in entries])
+            for entry, prob in zip(entries, probs):
+                entry["prob"] = float(prob)
+
+            result = {
+                "created_at": time.time(),
+                "input_word": VOCAB[input_id],
+                "candidates": entries,
+                "reused": reused,
+                "recomputed": recomputed,
+                "evicted": evicted,
+                "cache_size": len(cache),
+                "cache_limit": SCORE_CACHE_LIMIT,
+                "step": state["step"],
+            }
+            state["last_predict"] = _jsonable(result)
+            save_cache(state, cache)
+            save_state(state)
+        flash(
+            f"预测完成：复用 {reused} 条缓存分数，重算 {recomputed} 条"
+            + (f"，LRU 淘汰 {evicted} 条" if evicted else "")
+            + "；概率仅在所选候选词内归一化。",
+            "ok",
+        )
+        return redirect(url_for("index"))
+
+    @app.post("/correct")
+    def correct() -> Any:
+        with store.locked():
+            state = get_state()
+            raw_word = request.form.get("word", "").strip()
+            raw_vector = request.form.get("vector", "")
+            record: dict[str, Any] = {
+                "created_at": time.time(),
+                "word": raw_word,
+                "applied": False,
+                "purged": 0,
+            }
+            if raw_word not in VOCAB:
+                record["reason"] = "请从固定词表中选择要修正的词。"
+                state["last_correct"] = _jsonable(record)
+                save_state(state)
+                flash(record["reason"], "err")
+                return redirect(url_for("index"))
+
+            word_id = VOCAB.index(raw_word)
+            parts = [p.strip() for p in raw_vector.replace(",", " ").split()]
+            if len(parts) != D:
+                record["reason"] = (
+                    f"向量长度不符：需要恰好 {D} 个数字，收到 {len(parts)} 个。"
+                )
+                state["last_correct"] = _jsonable(record)
+                save_state(state)
+                flash(
+                    "已保留原权重与缓存：" + record["reason"],
+                    "err",
+                )
+                return redirect(url_for("index"))
+            try:
+                vector = [float(p) for p in parts]
+            except ValueError:
+                record["reason"] = "向量中含有无法解析为数字的条目。"
+                state["last_correct"] = _jsonable(record)
+                save_state(state)
+                flash("已保留原权重与缓存：" + record["reason"], "err")
+                return redirect(url_for("index"))
+            if not all(math.isfinite(x) for x in vector):
+                record["reason"] = "向量含非有限值（NaN/Inf），拒绝写入。"
+                state["last_correct"] = _jsonable(record)
+                save_state(state)
+                flash("已保留原权重与缓存：" + record["reason"], "err")
+                return redirect(url_for("index"))
+
+            new_embed = np.asarray(state["embed"], dtype=np.float64).copy()
+            old_row = new_embed[word_id].copy()
+            new_embed[word_id] = np.asarray(vector, dtype=np.float64)
+            # head is a transposed view of embed: the output weight of this
+            # word is updated through the same shared row; bias is untouched.
+            new_bias = np.asarray(state["bias"], dtype=np.float64)
+            changed_rows, purged = apply_mutation(state, new_embed, new_bias)
+            record.update(
+                {
+                    "applied": True,
+                    "purged": purged,
+                    "changed_rows": changed_rows,
+                    "old_row": old_row.tolist(),
+                    "new_row": vector,
+                }
+            )
+            state["last_correct"] = _jsonable(record)
+            save_state(state)
+        flash(
+            f"已把词 {raw_word} 的嵌入（及输出层对应权重）更新为新向量；"
+            f"当场清理失效缓存 {purged} 条。",
+            "ok",
+        )
         return redirect(url_for("index"))
 
     @app.errorhandler(413)

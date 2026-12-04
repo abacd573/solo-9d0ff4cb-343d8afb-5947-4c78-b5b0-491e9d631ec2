@@ -119,3 +119,43 @@ input[type=file] { color: var(--muted); font: inherit; }
 .diff-table { width: 100%; border-collapse: collapse; font-size: .86rem; margin: .5rem 0; }
 .diff-table th, .diff-table td { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid #232a33; }
 .diff-table th { color: var(--muted); font-weight: 500; }
+
+/* Restricted-vocabulary prediction + correction forms */
+.predict-form { display: grid; gap: .9rem; margin: .4rem 0 .8rem; }
+.form-block h3 { margin-bottom: .4rem; }
+.chip-row { display: flex; gap: .5rem; flex-wrap: wrap; }
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  border: 1px solid var(--line);
+  background: var(--panel2);
+  border-radius: 999px;
+  padding: .3rem .75rem;
+  cursor: pointer;
+  font-size: .88rem;
+}
+.chip input { accent-color: var(--accent); }
+.chip:has(input:checked) { border-color: #2c527a; background: #12263a; color: #9fd0ff; }
+.predict-form button { justify-self: start; }
+.tag.reused { color: #9fd0ff; border-color: #2c527a; background: #12263a; }
+.tag.recomputed { color: #ffd39a; border-color: #6b4e21; background: #2c2416; }
+.predict-table td:nth-child(2), .predict-table td:nth-child(3) { font-variant-numeric: tabular-nums; }
+.correct-form select, .correct-form input[type=text] {
+  background: var(--panel2);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: .5rem .7rem;
+  font: inherit;
+}
+.ver-row { display: flex; gap: .4rem; flex-wrap: wrap; margin-top: .3rem; }
+.ver-chip {
+  font-size: .72rem;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: .1rem .4rem;
+  background: #0f141a;
+}
+.ver-chip code { background: transparent; border: 0; padding: 0; color: var(--text); }
